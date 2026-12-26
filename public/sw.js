@@ -1,4 +1,4 @@
-const CACHE = 'gopher-agent-shell-v6';
+const CACHE = 'gopher-agent-shell-v7';
 const SHELL = ['./', 'index.html', 'app.js', 'capture-worklet.js', 'manifest.json',
   'icons/icon-192.png', 'icons/icon-512.png',
   'assets/gopher/body.png', 'assets/gopher/head.png',
