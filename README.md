@@ -1,0 +1,57 @@
+# gopher-agent
+
+Go言語マスコット Gopher の音声エージェント Web/PWA。
+はうエージェント（vagent-pwa）とは別リポジトリとして分離したもの
+（2026-12-26）。Gopherスプライトのみで、はう動画・サーバー声は含まない。
+
+## 構成
+- 静的サイト `public/`（相対パス構成、GitHub Pagesサブパス対応）＋
+  Go WASMコア `wasm/`（文分割・読み上げ整形・母音口形。
+  `GOOS=js GOARCH=wasm`、JSはDOM・マイク・音声・chibi-runtimeの
+  グルーのみ。WASM読込失敗時はJSフォールバック）
+- アバター: Gopherスプライト（ベース＋目＋口のレイヤー）。
+  chibi-ttsの音素タイミング（`durations`）で母音口形（あいうえお）を
+  音声に同期し、目ぱちは独立タイマー
+- ASR: chibi-asr（ブラウザ内、既定int4 18MB）。マイクトグル＋
+  約1.8秒無音で自動送信（最大60秒）、テキストはEnter送信
+  （IME変換中Enterは除外）
+- TTS: chibi-tts＋chibi-yomi（ブラウザ内）。声は設定で
+  mio / yamato を選択し localStorage 保存
+- チャット: `POST https://muse.irieda.com/chat-text`
+  （TTSなし。WorkerがVM中継なしで直接ガジェットAPIへ送る。
+  NDJSONテキストのみ、音声添付なし）
+- トークン: 設定画面で入力し localStorage 保存（削除ボタンあり）。
+  リポジトリ・Pagesアセットには含まれない
+- モデル／ランタイム取得: Pagesでは中継できないため、現状は
+  既存Worker中継 `https://vagent-pwa.nobonobo.workers.dev/{chibi,model,models}/*`
+  （CORS `*`）を絶対URLで参照する。完全独立化する場合は
+  gopher-agent専用Worker中継を立てる（未実施）
+
+## ローカル確認
+```bash
+cd wasm && GOOS=js GOARCH=wasm go build -o ../public/main.wasm .
+cd ../public && python3 -m http.server 8000
+# http://localhost:8000 （マイクは localhost か HTTPS でのみ許可）
+```
+`public/main.wasm` はCI生成物（gitignore済み）。無くても
+JSフォールバックで動作する。
+
+## GitHub公開手順
+PC `C:\Users\nobo\Dropbox\Projects\gopher-agent` で:
+```bash
+gh repo create nobonobo/gopher-agent --public --source=. --remote=origin --push
+```
+その後 GitHub の Settings → Pages → Source を
+「GitHub Actions」にする。以降 main へのpushで
+`.github/workflows/pages.yml` が Go test → WASMビルド →
+Pagesデプロイし、`https://nobonobo.github.io/gopher-agent/`
+で公開される。
+
+## 注意
+- iOS Safari: マイク許可は HTTPS 必須。音声再生はユーザー操作後で
+  ないと始まらないため、送信/録音ボタン押下時に AudioContext を
+  解錠している。バックグラウンド常時通話は不可
+- ASR は現状メインスレッド実行。認識中は UI が固まる可能性があり、
+  Web Worker 化が次段階
+- Service Worker はシェルのみキャッシュ。API・モデル・CDN は
+  ネットワーク直行
