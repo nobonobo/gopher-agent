@@ -54,11 +54,114 @@ function scheduleMouth(timings, frameMs){
     });
   mouthTimers.push(setTimeout(() => setMouth('closed'), t));
 }
-// blink timer (independent of mouth: sprite layers)
-setInterval(() => {
-  $('g-eyes').src = 'assets/gopher/eyes-closed.png';
-  setTimeout(() => $('g-eyes').src = 'assets/gopher/eyes-open.png', 140);
-}, 3400);
+// blink timer (independent of mouth: sprite layers; random interval,
+// occasional double blink / half-lid, like a living idle)
+(function blinkLoop(){
+  const wait = 2200 + Math.random() * 3200;
+  setTimeout(() => {
+    const eyes = $('g-eyes');
+    const blink = (done) => {
+      eyes.src = 'assets/gopher/eyes-half.png';
+      setTimeout(() => { eyes.src = 'assets/gopher/eyes-closed.png';
+        setTimeout(() => { eyes.src = 'assets/gopher/eyes-open.png'; done && done(); }, 110);
+      }, 55);
+    };
+    if (Math.random() < 0.18) blink(() => setTimeout(() => blink(blinkLoop), 160));
+    else blink(blinkLoop);
+  }, wait);
+})();
+
+// --- Live2D-like procedural idle motion ---
+// Head group (head+ears+eyes+mouth) sways/tilts/bobs around the neck,
+// ears wiggle independently (extracted ear layers), gaze drifts,
+// body breathes. Speaking adds amplitude-linked bob/nod via an
+// AnalyserNode on the TTS output; listening perks the ears and
+// stills the gaze. All values are smoothed (no jitter), layered
+// sines act as slow noise. Lip-sync (mouth src) and blink (eyes src)
+// stay independent of these transforms.
+// prefers-reduced-motion or the settings toggle stops everything.
+let speechAnalyser = null, speechLevel = 0;
+const motionState = { x:0, y:0, rot:0, earL:0, earR:0, gazeX:0, gazeY:0, breath:0 };
+const gazeTarget = { x:0, y:0 };
+let nextGazeAt = 0, nextTwitchAt = 0, twitch = null, nextTiltAt = 0, tiltEvent = null;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+function motionEnabled(){
+  const el = $('motion');
+  return (!el || el.checked) && !reducedMotion.matches;
+}
+function clearMotion(){
+  for (const id of ['g-head','g-body','g-ear-l','g-ear-r','g-eyes'])
+    $(id).style.transform = '';
+}
+function motionFrame(now){
+  requestAnimationFrame(motionFrame);
+  if (!motionEnabled() || document.hidden){ clearMotion(); return; }
+  const t = now / 1000;
+  const unit = $('gopher').clientWidth / 1024 || 0.5; // px per sprite px
+  // speaking level from TTS analyser (smoothed RMS)
+  let level = 0;
+  if (speechAnalyser && playingAudio){
+    const buf = new Float32Array(speechAnalyser.fftSize);
+    speechAnalyser.getFloatTimeDomainData(buf);
+    let sum = 0; for (const v of buf) sum += v * v;
+    level = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+  }
+  speechLevel += (level - speechLevel) * 0.35;
+  const speaking = speechLevel > 0.04;
+  const listening = typeof micOn !== 'undefined' && micOn && !ttsActive();
+  // occasional events: gaze shift, one-ear twitch, curious head tilt
+  if (now > nextGazeAt){
+    nextGazeAt = now + 1800 + Math.random() * 3200;
+    gazeTarget.x = listening ? (Math.random() - 0.5) * 2 : (Math.random() - 0.5) * 9;
+    gazeTarget.y = (Math.random() - 0.5) * 4;
+  }
+  if (now > nextTwitchAt){
+    nextTwitchAt = now + 3500 + Math.random() * 6000;
+    twitch = { side: Math.random() < 0.5 ? 'L' : 'R', start: now };
+  }
+  if (now > nextTiltAt){
+    nextTiltAt = now + 7000 + Math.random() * 9000;
+    tiltEvent = { start: now, amp: (Math.random() < 0.5 ? -1 : 1) * (1.6 + Math.random() * 1.6) };
+  }
+  const twitchDeg = (side) => {
+    if (!twitch || twitch.side !== side) return 0;
+    const e = (now - twitch.start) / 1000;
+    return e > 0.7 ? 0 : Math.sin(e * 28) * 7 * Math.exp(-e * 6);
+  };
+  let tilt = 0;
+  if (tiltEvent){
+    const e = (now - tiltEvent.start) / 1000;
+    if (e < 2.4) tilt = tiltEvent.amp * Math.sin(Math.min(1, e / 2.4) * Math.PI);
+  }
+  // targets: breathing + slow sway (layered sines) + state motion
+  const breath = Math.sin(t * 1.35);
+  const target = {
+    x: Math.sin(t * 0.53) * 5 + Math.sin(t * 1.31 + 1.7) * 2,
+    y: breath * 3.5 + (speaking ? -speechLevel * 9 + Math.sin(t * 9) * speechLevel * 2.5 : 0),
+    rot: Math.sin(t * 0.41 + 0.6) * 1.5 + Math.sin(t * 1.07) * 0.5 + tilt
+         + (speaking ? Math.sin(t * 5.2) * speechLevel * 1.6 : 0)
+         + (listening ? Math.sin(t * 0.9) * 0.8 : 0),
+    earL: Math.sin(t * 1.9 + 0.4) * 2.2 + twitchDeg('L') + (listening ? -3 : 0)
+          + (speaking ? Math.sin(t * 7.3) * speechLevel * 3 : 0),
+    earR: Math.sin(t * 1.7 + 2.1) * 2.2 + twitchDeg('R') + (listening ? 3 : 0)
+          + (speaking ? Math.cos(t * 6.7) * speechLevel * 3 : 0),
+    gazeX: gazeTarget.x, gazeY: gazeTarget.y,
+    breath,
+  };
+  // critically-damped-ish smoothing toward target (frame-rate aware)
+  const k = 1 - Math.exp(-0.016 * 7);
+  for (const key of Object.keys(target))
+    motionState[key] += (target[key] - motionState[key]) * k;
+  const s = motionState;
+  $('g-head').style.transform =
+    `translate(${(s.x * unit).toFixed(2)}px, ${(s.y * unit).toFixed(2)}px) rotate(${s.rot.toFixed(3)}deg)`;
+  $('g-body').style.transform = `scaleY(${(1 + s.breath * 0.004).toFixed(4)})`;
+  $('g-ear-l').style.transform = `rotate(${s.earL.toFixed(3)}deg)`;
+  $('g-ear-r').style.transform = `rotate(${s.earR.toFixed(3)}deg)`;
+  $('g-eyes').style.transform =
+    `translate(${(s.gazeX * unit).toFixed(2)}px, ${(s.gazeY * unit).toFixed(2)}px)`;
+}
+requestAnimationFrame(motionFrame);
 function cleanForSpeech(t){
   if (window.gopherCleanForSpeech) return window.gopherCleanForSpeech(t);
   return t.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, '')
@@ -94,7 +197,12 @@ function enqueueChibi(text){
       scheduleMouth(timings, sp.frameMs);
       await new Promise(res => {
         const src = ctx.createBufferSource(); src.buffer = buf;
-        src.connect(ctx.destination); src.onended = res; src.start();
+        if (!speechAnalyser){
+          speechAnalyser = ctx.createAnalyser();
+          speechAnalyser.fftSize = 512;
+          speechAnalyser.connect(ctx.destination);
+        }
+        src.connect(speechAnalyser); src.onended = res; src.start();
       });
     } catch(e){ setError('chibi-tts失敗: ' + e.message); }
     finally {
@@ -329,6 +437,12 @@ $('deleteToken').onclick = () => { localStorage.removeItem('muse-token'); $('tok
     localStorage.setItem('gopher-agent-voiceMode', $('voiceMode').value);
     ensureTTS().catch(e => setError('TTS読み込み失敗: ' + e.message));
   });
+}
+{
+  const savedMotion = localStorage.getItem('gopher-agent-motion');
+  if (savedMotion !== null) $('motion').checked = savedMotion === '1';
+  $('motion').addEventListener('change', () =>
+    localStorage.setItem('gopher-agent-motion', $('motion').checked ? '1' : '0'));
 }
 setStatus('準備完了（マイクON時にASRモデル取得）');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});

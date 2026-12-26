@@ -1,7 +1,8 @@
-const CACHE = 'gopher-agent-shell-v2';
+const CACHE = 'gopher-agent-shell-v3';
 const SHELL = ['./', 'index.html', 'app.js', 'capture-worklet.js', 'manifest.json',
   'icons/icon-192.png', 'icons/icon-512.png',
-  'assets/gopher/base-faceless.png', 'assets/gopher/eyes-open.png',
+  'assets/gopher/body.png', 'assets/gopher/head.png',
+  'assets/gopher/ear-left.png', 'assets/gopher/ear-right.png', 'assets/gopher/eyes-open.png',
   'assets/gopher/eyes-closed.png', 'assets/gopher/eyes-half.png',
   'assets/gopher/mouth-closed.png', 'assets/gopher/mouth-a.png',
   'assets/gopher/mouth-i.png', 'assets/gopher/mouth-u.png',
