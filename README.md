@@ -12,8 +12,12 @@ Go言語マスコット Gopher の音声エージェント Web/PWA。
 - アバター: Gopherスプライト（ベース＋目＋口のレイヤー）。
   chibi-ttsの音素タイミング（`durations`）で母音口形（あいうえお）を
   音声に同期し、目ぱちは独立タイマー
-- ASR: chibi-asr（ブラウザ内、既定int4 18MB）。マイクトグル＋
-  約1.8秒無音で自動送信（最大60秒）、テキストはEnter送信
+- ASR: chibi-asr（ブラウザ内、既定int4 18MB）。マイクボタンは
+  連続対話セッションのON/OFFのみで、会話ごとにOFFにならない。
+  `listen()` へストリーミングpushし、途中経過（partial）を表示、
+  発話確定（約0.6秒無音区切り）ごとに自動送信して聞き取り継続。
+  TTS再生中はエコー防止のため入力を破棄し、再生終了後に再開。
+  ターンは半二重キューで順次処理。テキストはEnter送信
   （IME変換中Enterは除外）
 - TTS: chibi-tts＋chibi-yomi（ブラウザ内）。声は設定で
   mio / yamato を選択し localStorage 保存

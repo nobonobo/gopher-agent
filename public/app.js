@@ -4,6 +4,8 @@ const setStatus = s => statusEl.textContent = s;
 const setError = s => errorEl.textContent = s || '';
 const log = s => { logEl.textContent += s; logEl.scrollTop = logEl.scrollHeight; };
 let playingAudio = false;
+let speechPending = 0; // queued+playing TTS sentences (echo gate for ASR)
+const ttsActive = () => playingAudio || speechPending > 0;
 
 // --- audio output ---
 let audioCtx = null, playChain = Promise.resolve();
@@ -75,6 +77,8 @@ function cleanForSpeech(t){
 function enqueueChibi(text){
   const clean = cleanForSpeech(text);
   if (!clean) return;
+  speechPending++;
+  onTtsGateChange();
   playChain = playChain.then(async () => {
     try {
       const sp = await ensureTTS();
@@ -93,7 +97,11 @@ function enqueueChibi(text){
         src.connect(ctx.destination); src.onended = res; src.start();
       });
     } catch(e){ setError('chibi-tts失敗: ' + e.message); }
-    finally { playingAudio = false; setMouth('closed'); }
+    finally {
+      playingAudio = false; setMouth('closed');
+      speechPending = Math.max(0, speechPending - 1);
+      onTtsGateChange();
+    }
   });
 }
 // chunk text -> sentences for chibi mode (speak as sentences complete)
@@ -113,6 +121,13 @@ function flushSpeech(){ if (speechBuf.trim()) enqueueChibi(speechBuf); speechBuf
 
 
 // --- chat NDJSON (TTSなし: Workerが直接ガジェットAPIへ送る) ---
+// Half-duplex turn queue: utterances arriving while a reply streams
+// (or TTS plays) wait their turn instead of overlapping requests.
+let turnChain = Promise.resolve();
+function queueChat(text){
+  turnChain = turnChain.then(() => sendChat(text)).catch(()=>{});
+  return turnChain;
+}
 async function sendChat(text){
   const token = localStorage.getItem('muse-token') || '';
   if (!token) { setError('設定でトークンを保存してください'); return; }
@@ -139,7 +154,7 @@ async function sendChat(text){
         if (ev.type === 'chunk'){ log(ev.text || ''); feedSpeech(ev.text || ''); }
         else if (ev.type === 'status'){ setStatus(ev.activity + ' / ' + ev.state); }
         else if (ev.type === 'error') setError('エラー: ' + (ev.error || JSON.stringify(ev)));
-        else if (ev.type === 'done'){ setStatus('準備完了'); flushSpeech(); }
+        else if (ev.type === 'done'){ flushSpeech(); setStatus(micOn ? '聞き取り中…（マイク継続中）' : '準備完了'); }
       }
     }
   } catch(e){ setError('通信失敗: ' + e.message); setStatus('失敗'); }
@@ -166,81 +181,137 @@ async function ensureASR(){
   return asrLoading;
 }
 
-let mediaStream = null, recorder = null, chunks = [];
-let recState = 'idle'; // idle | starting | recording
+// --- continuous streaming ASR (chibi-asr listen()) ---
+// Mic button toggles a listening *session* only: it stays on across
+// turns. Audio is pushed to listener.push() as it arrives, partial
+// text is shown live, and each finalized utterance (0.6s silence
+// segment) is queued as a chat turn. The mic is never turned off
+// per turn; only tapping the button again ends the session.
+let mediaStream = null, capture = null, listener = null;
+let micOn = false, micStarting = false;
 const ptt = $('ptt');
+const partialEl = $('partial');
+function setPartial(s){ if (partialEl) partialEl.textContent = s || ''; }
 function setRecUI(){
-  ptt.textContent = recState === 'recording' ? '録音中…無音で自動送信／タップで即送信'
-    : recState === 'starting' ? '準備中…' : 'タップして話す';
-  ptt.classList.toggle('recording', recState === 'recording');
+  ptt.textContent = micStarting ? '準備中…'
+    : micOn ? (ttsActive() ? 'マイクON（再生中は聞き取り一時停止）タップでOFF'
+                           : 'マイクON・聞き取り中…タップでOFF')
+    : 'マイクをONにして連続対話';
+  ptt.classList.toggle('recording', micOn);
 }
-async function startRec(){
+// Echo gate: while TTS is queued/playing, mic samples are dropped
+// (not pushed to the recognizer) so the agent does not recognize
+// its own voice. A fresh listener on gate transitions discards any
+// partial built from echo or from speech cut off by playback.
+let gateWasActive = false;
+function onTtsGateChange(){
+  const active = ttsActive();
+  if (micOn && listener && active !== gateWasActive){
+    try { listener = recognizer.listen(); } catch(e){ /* keep old */ }
+    setPartial('');
+    resetResampler();
+    if (!active) setStatus('聞き取り中…（マイク継続中）');
+  }
+  gateWasActive = active;
+  setRecUI();
+}
+// Streaming resample capture-rate Float32 -> 16kHz Int16, batched
+// to ~0.2s pushes so listen() is not called per worklet quantum.
+let rsPhase = 0, rsCarry = new Float32Array(0), pcmBatch = [], pcmBatchLen = 0;
+function resetResampler(){ rsPhase = 0; rsCarry = new Float32Array(0); pcmBatch = []; pcmBatchLen = 0; }
+function pushCapture(data, rate){
+  const ratio = rate / 16000;
+  const buf = new Float32Array(rsCarry.length + data.length);
+  buf.set(rsCarry); buf.set(data, rsCarry.length);
+  const out = [];
+  let pos = rsPhase;
+  while (pos < buf.length){
+    const s = Math.max(-1, Math.min(1, buf[Math.floor(pos)]));
+    out.push(s * 32767);
+    pos += ratio;
+  }
+  const consumed = Math.min(buf.length, Math.floor(pos));
+  rsCarry = buf.slice(consumed);
+  rsPhase = pos - consumed;
+  if (out.length){
+    const pcm = Int16Array.from(out);
+    pcmBatch.push(pcm); pcmBatchLen += pcm.length;
+  }
+  if (pcmBatchLen >= 3200) flushPcm();
+}
+function flushPcm(){
+  if (!listener || !pcmBatchLen) { pcmBatch = []; pcmBatchLen = 0; return; }
+  const pcm = new Int16Array(pcmBatchLen); let o = 0;
+  for (const c of pcmBatch) { pcm.set(c, o); o += c.length; }
+  pcmBatch = []; pcmBatchLen = 0;
+  try {
+    const r = JSON.parse(listener.push(pcm));
+    setPartial(r.partial || '');
+    for (const u of (r.utterances || [])){
+      const text = (u.text || u.sel || '').trim();
+      if (text){ setPartial(''); queueChat(text); }
+    }
+  } catch(e){ setError('認識失敗: ' + e.message); }
+}
+async function startListening(){
   ensureAudio(); // user gesture: unlock audio
-  recState = 'starting'; setRecUI();
+  micStarting = true; setRecUI();
   try {
     await ensureASR();
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio:true });
-    chunks = [];
+    await ensureTTS().catch(()=>{}); // warm TTS so first reply is not delayed
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true }
+    });
     const ctx = new AudioContext();
     const src = ctx.createMediaStreamSource(mediaStream);
     await ctx.audioWorklet.addModule('capture-worklet.js');
     const proc = new AudioWorkletNode(ctx, 'capture-processor');
     src.connect(proc); // output not connected: capture only, no monitoring
-    recorder = { ctx, proc, src };
-    // 無音タイムアウト自動送信: 発話後に約1.8秒無音が続いたら停止して送信
-    let speechSeen = false, lastSpeechAt = 0;
-    const recStartedAt = performance.now();
+    capture = { ctx, proc, src };
+    listener = recognizer.listen();
+    resetResampler();
+    gateWasActive = ttsActive();
     proc.port.onmessage = e => {
-      const data = e.data;
-      chunks.push(data);
-      let sum = 0;
-      for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
-      const rms = Math.sqrt(sum / data.length);
-      const now = performance.now();
-      if (rms > 0.02) { speechSeen = true; lastSpeechAt = now; }
-      if (recState === 'recording' &&
-          ((speechSeen && now - lastSpeechAt > 1800) || now - recStartedAt > 60000)){
-        stopRec();
-      }
+      if (!micOn || ttsActive()) return; // echo gate: drop while speaking
+      pushCapture(e.data, ctx.sampleRate);
     };
-    recState = 'recording'; setRecUI();
-    setStatus('録音中…');
-  } catch(e){ recState = 'idle'; setRecUI(); setError('マイク/ASR失敗: ' + e.message); }
+    micOn = true;
+    setStatus('聞き取り中…（マイク継続中）');
+  } catch(e){ setError('マイク/ASR失敗: ' + e.message); }
+  micStarting = false; setRecUI();
 }
-async function stopRec(){
-  if (!recorder) { recState = 'idle'; setRecUI(); return; }
-  recState = 'idle'; setRecUI();
-  const { ctx, proc, src } = recorder; recorder = null;
-  proc.port.onmessage = null;
-  proc.disconnect(); src.disconnect();
-  mediaStream?.getTracks().forEach(t => t.stop());
-  const rate = ctx.sampleRate; await ctx.close();
-  // resample to 16kHz Int16
-  const total = chunks.reduce((a,c)=>a+c.length,0);
-  const flat = new Float32Array(total); let o = 0;
-  for (const c of chunks) { flat.set(c, o); o += c.length; }
-  const ratio = rate / 16000, outLen = Math.floor(total / ratio);
-  const pcm = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i++){
-    const s = Math.max(-1, Math.min(1, flat[Math.floor(i * ratio)]));
-    pcm[i] = s * 32767;
-  }
+async function stopListening(){
+  micOn = false; setRecUI(); setPartial('');
+  // Flush any in-progress utterance as a final turn before closing.
   try {
-    setStatus('認識中…');
-    const r = JSON.parse(recognizer.recognize(pcm));
-    const text = (r.sel || r.text || '').trim();
-    if (text) sendChat(text); else { setStatus('聞き取れませんでした'); }
-  } catch(e){ setError('認識失敗: ' + e.message); }
+    flushPcm();
+    if (listener){
+      const r = JSON.parse(listener.finish());
+      for (const u of (r.utterances || [])){
+        const text = (u.text || u.sel || '').trim();
+        if (text) queueChat(text);
+      }
+    }
+  } catch(e){ /* closing anyway */ }
+  listener = null;
+  if (capture){
+    const { ctx, proc, src } = capture; capture = null;
+    proc.port.onmessage = null;
+    proc.disconnect(); src.disconnect();
+    await ctx.close().catch(()=>{});
+  }
+  mediaStream?.getTracks().forEach(t => t.stop());
+  mediaStream = null;
+  setStatus('準備完了');
 }
-
 ptt.addEventListener('click', () => {
-  if (recState === 'idle') startRec();
-  else if (recState === 'recording') stopRec();
+  if (micStarting) return;
+  if (micOn) stopListening(); else startListening();
 });
 setRecUI();
 function sendText(){
   const t = $('text').value.trim();
-  if (t){ $('text').value=''; ensureAudio(); sendChat(t); }
+  if (t){ $('text').value=''; ensureAudio(); queueChat(t); }
 }
 $('send').onclick = sendText;
 $('text').addEventListener('keydown', e => {
@@ -259,5 +330,5 @@ $('deleteToken').onclick = () => { localStorage.removeItem('muse-token'); $('tok
     ensureTTS().catch(e => setError('TTS読み込み失敗: ' + e.message));
   });
 }
-setStatus('準備完了（初回録音時にASRモデル取得）');
+setStatus('準備完了（マイクON時にASRモデル取得）');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});

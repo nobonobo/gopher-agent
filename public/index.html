@@ -13,6 +13,7 @@ body{font-family:system-ui,sans-serif;margin:0;padding:16px;max-width:560px;marg
 #status{color:#555;font-size:14px;min-height:1.4em;margin:8px 0}
 #error{color:#b00020;white-space:pre-wrap}
 #log{white-space:pre-wrap;border:1px solid #ddd;border-radius:12px;padding:12px;min-height:120px}
+#partial{color:#888;min-height:1.4em;margin:4px 0;font-size:15px}
 button{font-size:16px;padding:12px 16px;border-radius:12px;cursor:pointer}
 #ptt{width:100%;padding:20px;touch-action:manipulation;user-select:none}
 #ptt.recording{background:#b00020;color:#fff}
@@ -30,8 +31,9 @@ select{font-size:16px;padding:8px}
 <div id="status">準備中…</div>
 <div id="error"></div>
 <div id="log"></div>
+<div id="partial"></div>
 <div class="row"><input id="text" placeholder="テキストでも話せます"><button id="send">送信</button></div>
-<button id="ptt">タップして話す</button>
+<button id="ptt">マイクをONにして連続対話</button>
 <details><summary>設定</summary>
 <div class="row"><input id="token" type="password" placeholder="Bearerトークン"><button id="saveToken">保存</button><button id="deleteToken">削除</button></div>
 <div class="row"><label><input type="checkbox" id="int4" checked> ASR int4（18MB・軽量）</label></div>
